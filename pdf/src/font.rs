@@ -654,7 +654,11 @@ fn parse_cmap(data: &[u8]) -> Result<ToUnicodeMap> {
                 if a.is_err() {
                     break;
                 }
-                let b = parse_with_lexer(&mut lexer, &NoResolve, ParseFlags::STRING);
+                let b = parse_with_lexer(
+                    &mut lexer,
+                    &NoResolve,
+                    ParseFlags::STRING | ParseFlags::NAME,
+                );
                 match (a, b) {
                     (Ok(Primitive::String(cid_data)), Ok(Primitive::String(unicode_data))) => {
                         let cid = parse_cid(&cid_data)?;
@@ -663,6 +667,9 @@ fn parse_cmap(data: &[u8]) -> Result<ToUnicodeMap> {
                             Ok(unicode) => map.insert(cid, unicode),
                             Err(_) => warn!("invalid unicode for cid {cid} {bytes:?}"),
                         }
+                    }
+                    (Ok(_), Ok(Primitive::Name(name))) => {
+                        warn!("glyph name {name} in ToUnicode is not supported")
                     }
                     _ => break,
                 }
@@ -686,19 +693,26 @@ fn parse_cmap(data: &[u8]) -> Result<ToUnicodeMap> {
                     ) if unicode_data.data.len() > 0 => {
                         let cid_start = parse_cid(&cid_start_data)?;
                         let cid_end = parse_cid(&cid_end_data)?;
-                        let mut unicode_data = unicode_data.into_bytes();
+                        let bytes = unicode_data.as_bytes();
+                        let Ok(mut prefix) =
+                            utf16be_to_char(bytes).collect::<std::result::Result<String, _>>()
+                        else {
+                            warn!("invalid unicode for cid {cid_start} {bytes:?}");
+                            continue;
+                        };
+                        let last = prefix.pop();
 
-                        for cid in cid_start..=cid_end {
-                            match utf16be_to_string(&unicode_data) {
-                                Ok(unicode) => map.insert(cid, unicode),
-                                Err(_) => warn!("invalid unicode for cid {cid} {unicode_data:?}"),
+                        // Only the last character changes. 9.10.3 does not allow its last byte
+                        // to go past 255, but MuPDF, pypdf and pdfminer.six go on.
+                        for (i, cid) in (cid_start..=cid_end).enumerate() {
+                            let mut unicode = prefix.clone();
+                            if let Some(last) = last {
+                                let Some(c) = char::from_u32(last as u32 + i as u32) else {
+                                    continue; // a surrogate
+                                };
+                                unicode.push(c);
                             }
-                            let last = unicode_data.last_mut().unwrap();
-                            if *last < 255 {
-                                *last += 1;
-                            } else {
-                                break;
-                            }
+                            map.insert(cid, unicode.into());
                         }
                     }
                     (
@@ -805,7 +819,39 @@ pub fn write_cmap(map: &ToUnicodeMap) -> String {
 #[cfg(test)]
 mod tests {
 
-    use crate::font::{utf16be_to_char, utf16be_to_string, utf16be_to_string_lossy};
+    use crate::font::{parse_cmap, utf16be_to_char, utf16be_to_string, utf16be_to_string_lossy};
+
+    #[test]
+    fn bfrange_goes_past_the_last_byte() {
+        let map = parse_cmap(
+            b"2 beginbfrange\n<0001> <0010> <00FA>\n<0011> <0020> <0066D83DDDFA>\nendbfrange",
+        )
+        .unwrap();
+        assert_eq!(map.len(), 32);
+        assert_eq!(map.get(0x01), Some("\u{fa}"));
+        assert_eq!(map.get(0x06), Some("\u{ff}"));
+        assert_eq!(map.get(0x07), Some("\u{100}"));
+        assert_eq!(map.get(0x10), Some("\u{109}"));
+        assert_eq!(map.get(0x11), Some("f\u{1f5fa}"));
+        assert_eq!(map.get(0x20), Some("f\u{1f609}"));
+
+        // all codes but the surrogates
+        let map = parse_cmap(b"1 beginbfrange\n<0000> <FFFF> <0000>\nendbfrange").unwrap();
+        assert_eq!(map.len(), 0x10000 - 0x800);
+        assert_eq!(map.get(0x3b1), Some("\u{3b1}"));
+        assert_eq!(map.get(0xfb01), Some("\u{fb01}"));
+    }
+
+    #[test]
+    fn bfchar_goes_on_after_a_glyph_name() {
+        let map =
+            parse_cmap(b"3 beginbfchar\n<01> <0041>\n<02> /quotesingle\n<03> <0043>\nendbfchar")
+                .unwrap();
+        assert_eq!(map.get(1), Some("A"));
+        assert_eq!(map.get(2), None);
+        assert_eq!(map.get(3), Some("C"));
+    }
+
     #[test]
     fn utf16be_to_string_quick() {
         let v = vec![0x20, 0x09];
