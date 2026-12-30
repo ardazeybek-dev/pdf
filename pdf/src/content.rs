@@ -251,14 +251,20 @@ fn expand_abbr(p: Primitive, alt: &[(&str, &str)]) -> Primitive {
 /// an inline image. `data` starts at the white space after `ID`.
 fn find_inline_image_end(data: &[u8]) -> Option<usize> {
     let is_text = |&b: &u8| b != 0 && (is_whitespace(b) || (b' '..=b'~').contains(&b));
-    (0..data.len().saturating_sub(2)).find(|&pos| {
+    let mut candidates = (0..data.len().saturating_sub(2)).filter(|&pos| {
         let (end, rest) = data[pos..].split_at(3);
         is_whitespace(end[0])
             && &end[1..] == b"EI"
             && rest.first().map_or(true, |&b| is_whitespace(b))
-            // The image data can contain " EI " too, but then it goes on with binary data.
-            && rest.iter().take(10).all(is_text)
-    })
+    });
+    let first = candidates.next()?;
+    // The image data can contain " EI " too, but then it goes on with binary data.
+    // A string with other characters can also follow the image, so if nothing
+    // else fits, the first one is the end.
+    std::iter::once(first)
+        .chain(candidates)
+        .find(|&pos| data[pos + 3..].iter().take(10).all(is_text))
+        .or(Some(first))
 }
 
 fn inline_image(lexer: &mut Lexer, resolve: &impl Resolve) -> Result<Arc<ImageXObject>> {
@@ -1554,6 +1560,8 @@ EI
             ("aEI b\nEI Q", "aEI b"),
             ("a EI \0\0 b\nEI Q", "a EI \0\0 b"),
             ("a EI \x01 b\nEI Q", "a EI \x01 b"),
+            // the end, although it is not followed by text only
+            ("ab EI Q (\u{e9}) Tj", "ab"),
         ] {
             let content = format!("BI /W 1 /H 1 /BPC 8 /CS /G ID {data}");
             let ops = parse_ops(content.as_bytes(), &NoResolve).unwrap();
