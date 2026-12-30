@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::error::*;
 use crate::object::*;
-use crate::parser::{Lexer, Substr, parse_with_lexer, parse_with_lexer_from, ParseFlags};
+use crate::parser::{Lexer, Substr, is_whitespace, parse_with_lexer, parse_with_lexer_from, ParseFlags};
 use crate::primitive::*;
 use crate::enc::{StreamFilter, encode_hex};
 use crate as pdf;
@@ -247,6 +247,20 @@ fn expand_abbr(p: Primitive, alt: &[(&str, &str)]) -> Primitive {
     }
 }
 
+/// The position of the white space in front of the `EI` that ends the data of
+/// an inline image. `data` starts at the white space after `ID`.
+fn find_inline_image_end(data: &[u8]) -> Option<usize> {
+    let is_text = |&b: &u8| b != 0 && (is_whitespace(b) || (b' '..=b'~').contains(&b));
+    (0..data.len().saturating_sub(2)).find(|&pos| {
+        let (end, rest) = data[pos..].split_at(3);
+        is_whitespace(end[0])
+            && &end[1..] == b"EI"
+            && rest.first().map_or(true, |&b| is_whitespace(b))
+            // The image data can contain " EI " too, but then it goes on with binary data.
+            && rest.iter().take(10).all(is_text)
+    })
+}
+
 fn inline_image(lexer: &mut Lexer, resolve: &impl Resolve) -> Result<Arc<ImageXObject>> {
     let mut dict = Dictionary::new();
     loop {
@@ -279,10 +293,11 @@ fn inline_image(lexer: &mut Lexer, resolve: &impl Resolve) -> Result<Arc<ImageXO
     let data_start = lexer.get_pos() + 1;
 
     // find the end before try parsing.
-    if lexer.seek_substr("\nEI").is_none() {
+    let Some(len) = find_inline_image_end(lexer.get_remaining_slice()) else {
         bail!("inline image exceeds expected data range");
-    }
-    let data_end = lexer.get_pos() - 3;
+    };
+    let data_end = data_start.max(lexer.get_pos() + len);
+    lexer.offset_pos(len + 3);
 
     // ugh
     let bits_per_component = dict.get("BitsPerComponent").map(|p| p.as_integer()).transpose()?;
@@ -1522,6 +1537,35 @@ EI
 "###;
         let mut lexer = Lexer::new(data);
         assert!(inline_image(&mut lexer, &NoResolve).is_ok());
+    }
+
+    #[test]
+    fn inline_image_ends_at_any_white_space() {
+        for (data, expected) in [
+            ("ab EI Q", "ab"),
+            ("ab\rEI\rQ", "ab"),
+            ("ab\r\nEI\r\nQ", "ab\r"),
+            ("ab\n\nEI\nQ\nBI /W 1 /H 1 ID x\nEI", "ab\n"),
+            ("ab\n EI\tQ", "ab\n"),
+            ("ab\nEI", "ab"),
+            ("EI Q", ""),
+            // not the end
+            ("a EIb\nEI Q", "a EIb"),
+            ("aEI b\nEI Q", "aEI b"),
+            ("a EI \0\0 b\nEI Q", "a EI \0\0 b"),
+            ("a EI \x01 b\nEI Q", "a EI \x01 b"),
+        ] {
+            let content = format!("BI /W 1 /H 1 /BPC 8 /CS /G ID {data}");
+            let ops = parse_ops(content.as_bytes(), &NoResolve).unwrap();
+            let [Op::InlineImage { ref image }, ..] = ops[..] else {
+                panic!("{content:?}: {ops:?}")
+            };
+            assert_eq!(&*image.inner.data(&NoResolve).unwrap(), expected.as_bytes(), "{content:?}");
+            if content.contains('Q') {
+                assert!(matches!(ops[1], Op::Restore), "{content:?}: {ops:?}");
+            }
+        }
+        assert!(parse_ops(b"BI /W 1 /H 1 /BPC 8 /CS /G ID abEI", &NoResolve).is_err());
     }
 
     #[test]

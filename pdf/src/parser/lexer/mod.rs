@@ -40,7 +40,7 @@ fn boundary(data: &[u8], pos: usize, condition: impl Fn(u8) -> bool) -> usize {
 }
 
 #[inline]
-fn is_whitespace(b: u8) -> bool {
+pub(crate) fn is_whitespace(b: u8) -> bool {
     // PDF 32000-1:2008 7.2.2 Table 1: NUL, HT, LF, FF, CR, SP (the form feed is
     // the one that is easy to forget).
     matches!(b, 0 | b'\t' | b'\n' | 0x0c | b'\r' | b' ')
@@ -292,26 +292,11 @@ impl<'a> Lexer<'a> {
     /// Moves pos to after the found `substr`. Returns Substr with traversed text if `substr` is found.
     #[allow(dead_code)]
     pub fn seek_substr(&mut self, substr: impl AsRef<[u8]>) -> Option<Substr<'a>> {
-        //
         let substr = substr.as_ref();
         let start = self.pos;
-        let mut matched = 0;
-        loop {
-            if self.pos >= self.buf.len() {
-                return None
-            }
-            if self.buf[self.pos] == substr[matched] {
-                matched += 1;
-            } else {
-                matched = 0;
-            }
-            if matched == substr.len() {
-                break;
-            }
-            self.pos += 1;
-        }
-        self.pos += 1;
-        Some(self.new_substr(start..(self.pos - substr.len())))
+        let len = self.buf[start..].windows(substr.len()).position(|w| w == substr)?;
+        self.pos = start + len + substr.len();
+        Some(self.new_substr(start..start + len))
     }
 
     //TODO perhaps seek_substr_back should, like back(), move to the first letter of the substr.
