@@ -6,7 +6,6 @@ use crate::parser::{parse_with_lexer, Lexer, ParseFlags};
 use crate::primitive::*;
 use datasize::DataSize;
 use istring::SmallString;
-use itertools::Itertools;
 use std::collections::HashMap;
 use std::convert::TryInto;
 use std::fmt::Write;
@@ -742,8 +741,22 @@ fn write_unicode(out: &mut String, unicode: &str) {
     }
     write!(out, ">").unwrap();
 }
+/// Write a complete ToUnicode CMap (9.10.3), with two bytes per character code.
 pub fn write_cmap(map: &ToUnicodeMap) -> String {
-    let mut buf = String::new();
+    // the largest number of entries in one bfchar or bfrange section
+    const SECTION_LEN: usize = 100;
+
+    let mut buf = String::from(
+        "/CIDInit /ProcSet findresource begin\n\
+         12 dict begin\n\
+         begincmap\n\
+         /CIDSystemInfo <</Registry (Adobe) /Ordering (UCS) /Supplement 0>> def\n\
+         /CMapName /Adobe-Identity-UCS def\n\
+         /CMapType 2 def\n\
+         1 begincodespacerange\n\
+         <0000> <FFFF>\n\
+         endcodespacerange\n",
+    );
     let mut list: Vec<(u16, &str)> = map
         .inner
         .iter()
@@ -751,61 +764,94 @@ pub fn write_cmap(map: &ToUnicodeMap) -> String {
         .collect();
     list.sort();
 
-    let mut remaining = &list[..];
-    let blocks = std::iter::from_fn(move || {
-        if remaining.len() == 0 {
-            return None;
+    // The codes of a range differ only in their last byte.
+    let (single, ranges): (Vec<_>, Vec<_>) = list
+        .chunk_by(|&(a, _), &(b, _)| b - a == 1 && a >> 8 == b >> 8)
+        .partition(|block| block.len() == 1);
+
+    for section in single.chunks(SECTION_LEN) {
+        writeln!(buf, "{} beginbfchar", section.len()).unwrap();
+        for &(cid, uni) in section.iter().copied().flatten() {
+            write_cid(&mut buf, cid);
+            write!(buf, " ").unwrap();
+            write_unicode(&mut buf, uni);
+            writeln!(buf).unwrap();
         }
-        let first_cid = remaining[0].0;
-        let seq_len = remaining
-            .iter()
-            .enumerate()
-            .take_while(|&(i, &(cid, _))| cid == first_cid + i as u16)
-            .count();
-
-        let (block, tail) = remaining.split_at(seq_len);
-        remaining = tail;
-        Some(block)
-    });
-
-    for (single, group) in &blocks.chunk_by(|b| b.len() == 1) {
-        if single {
-            writeln!(buf, "beginbfchar").unwrap();
-            for block in group {
-                for &(cid, uni) in block {
-                    write_cid(&mut buf, cid);
+        writeln!(buf, "endbfchar").unwrap();
+    }
+    for section in ranges.chunks(SECTION_LEN) {
+        writeln!(buf, "{} beginbfrange", section.len()).unwrap();
+        for block in section {
+            write_cid(&mut buf, block[0].0);
+            write!(buf, " ").unwrap();
+            write_cid(&mut buf, block[block.len() - 1].0);
+            write!(buf, " [").unwrap();
+            for (i, &(_cid, u)) in block.iter().enumerate() {
+                if i > 0 {
                     write!(buf, " ").unwrap();
-                    write_unicode(&mut buf, uni);
-                    writeln!(buf).unwrap();
                 }
+                write_unicode(&mut buf, u);
             }
-            writeln!(buf, "endbfchar").unwrap();
-        } else {
-            writeln!(buf, "beginbfrange").unwrap();
-            for block in group {
-                write_cid(&mut buf, block[0].0);
-                write!(buf, " ").unwrap();
-                write_cid(&mut buf, block.last().unwrap().0);
-                write!(buf, " [").unwrap();
-                for (i, &(_cid, u)) in block.iter().enumerate() {
-                    if i > 0 {
-                        write!(buf, ", ").unwrap();
-                    }
-                    write_unicode(&mut buf, u);
-                }
-                writeln!(buf, "]").unwrap();
-            }
-            writeln!(buf, "endbfrange").unwrap();
+            writeln!(buf, "]").unwrap();
         }
+        writeln!(buf, "endbfrange").unwrap();
     }
 
+    buf.push_str(
+        "endcmap\n\
+         CMapName currentdict /CMap defineresource pop\n\
+         end\n\
+         end\n",
+    );
     buf
 }
 
 #[cfg(test)]
 mod tests {
 
-    use crate::font::{utf16be_to_char, utf16be_to_string, utf16be_to_string_lossy};
+    use crate::font::{
+        parse_cmap, utf16be_to_char, utf16be_to_string, utf16be_to_string_lossy, write_cmap,
+        ToUnicodeMap,
+    };
+
+    #[test]
+    fn cmap_round_trip() {
+        let entries = [
+            (0x0003, " "),
+            (0x0005, "a"),
+            (0x0006, "ffi"),
+            (0x0007, "\u{1D11E}"),
+            (0x00FF, "b"),
+            (0x0100, "c"),
+            (0x0101, "d"),
+            (0xFFFF, "e"),
+        ];
+        let map = ToUnicodeMap::create(entries.iter().map(|&(cid, s)| (cid, s.into())));
+        let cmap = write_cmap(&map);
+        assert!(cmap.contains(
+            "3 beginbfchar\n<0003> <0020>\n<00FF> <0062>\n<FFFF> <0065>\nendbfchar\n\
+             2 beginbfrange\n<0005> <0007> [<0061> <006600660069> <D834DD1E>]\n\
+             <0100> <0101> [<0063> <0064>]\nendbfrange\n"
+        ));
+
+        let parsed = parse_cmap(cmap.as_bytes()).unwrap();
+        let mut parsed: Vec<_> = parsed.iter().collect();
+        parsed.sort();
+        assert_eq!(parsed, entries);
+    }
+
+    #[test]
+    fn cmap_sections_have_at_most_100_entries() {
+        let map = ToUnicodeMap::create((0..250).map(|i| (i * 2, "x".into())));
+        let cmap = write_cmap(&map);
+        let counts: Vec<_> = cmap
+            .lines()
+            .filter_map(|l| l.strip_suffix(" beginbfchar"))
+            .collect();
+        assert_eq!(counts, ["100", "100", "50"]);
+        assert_eq!(parse_cmap(cmap.as_bytes()).unwrap().len(), 250);
+    }
+
     #[test]
     fn utf16be_to_string_quick() {
         let v = vec![0x20, 0x09];
