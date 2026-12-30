@@ -101,12 +101,22 @@ fn decode_name(rest: &[u8]) -> Result<SmallString> {
 
 fn parse_dictionary_object(lexer: &mut Lexer, r: &impl Resolve, ctx: Option<&Context>, max_depth: usize) -> Result<Dictionary> {
     let mut dict = Dictionary::default();
+    // Whether /Contents is a string that was not decrypted yet
+    let mut encrypted_contents = false;
     loop {
         // Expect a Name (and Object) or the '>>' delimiter
         let token = t!(lexer.next());
         if token.starts_with(b"/") {
             let key: Name = t!(decode_name(&token.reslice(1..))).into();
-            let obj = t!(parse_with_lexer_ctx(lexer, r, ctx, ParseFlags::ANY, max_depth));
+            let mut value_ctx = ctx;
+            if key.as_str() == "Contents" && ctx.is_some_and(|ctx| ctx.decoder.is_some()) {
+                let next = t!(lexer.peek());
+                encrypted_contents = next.equals(b"<") || next.equals(b"(");
+                if encrypted_contents {
+                    value_ctx = None;
+                }
+            }
+            let obj = t!(parse_with_lexer_ctx(lexer, r, value_ctx, ParseFlags::ANY, max_depth));
             // 7.3.9: an entry whose value is null shall be treated as absent.
             if !matches!(obj, Primitive::Null) {
                 dict.insert(key, obj);
@@ -117,7 +127,20 @@ fn parse_dictionary_object(lexer: &mut Lexer, r: &impl Resolve, ctx: Option<&Con
             err!(PdfError::UnexpectedLexeme{ pos: lexer.get_pos(), lexeme: token.to_string(), expected: "/ or >>"});
         }
     }
+    if encrypted_contents && !is_signature(&dict) {
+        if let (Some(ctx), Some(Primitive::String(contents))) = (ctx, dict.get("Contents")) {
+            let mut contents = contents.data.clone();
+            contents = t!(ctx.decrypt(&mut contents)).into();
+            dict.insert("Contents", PdfString::new(contents));
+        }
+    }
     Ok(dict)
+}
+
+/// Whether `dict` is a signature dictionary. Its /Contents is not encrypted (ISO 32000-2, 7.6.2).
+fn is_signature(dict: &Dictionary) -> bool {
+    matches!(dict.get("Type"), Some(Primitive::Name(name)) if name == "Sig" || name == "DocTimeStamp")
+        && dict.get("ByteRange").is_some()
 }
 
 fn parse_stream_object(dict: Dictionary, lexer: &mut Lexer, r: &impl Resolve, ctx: &Context) -> Result<PdfStream> {
